@@ -116,7 +116,7 @@ function turnMeta(turn) {
 function renderMetrics(t = {}) {
   const values = {
     upload: ms(t.upload), transcription: secs(t.transcription), generation: secs(t.generation),
-    synthesis: secs(t.synthesis), musetalk: secs(t.musetalk), avatar: secs(t.avatar),
+    synthesis: secs(t.synthesis), musetalk: secs(t.musetalk), avatar: secs(t.avatar), queue: secs(t.queue),
     server: secs(t.server), roundtrip: ms(t.roundtrip), stoptoplay: ms(t.stoptoplay), recording: t.recording || "–",
   };
   for (const dd of els.metrics.querySelectorAll("dd")) dd.textContent = values[dd.dataset.k] ?? "–";
@@ -299,7 +299,7 @@ function errorText(status, data) {
   const text = typeof detail === "string" ? detail : JSON.stringify(detail);
   if (data && data.no_speech) return "I didn't catch any speech. Speak a little louder or closer to the microphone and try again.";
   if (status === 422 && data && data.failed_stage === "transcription") return `Could not read that audio: ${text}`;
-  if (status === 429) return "Still working on the previous turn. Please wait for it to finish.";
+  if (status === 429) return "Stella is busy with other conversations right now. Please try again in a few seconds.";
   if (status === 503) return `A model service is not ready: ${text} Check http://localhost:8000/health.`;
   return `Request failed (${status}): ${text || "unknown error"}`;
 }
@@ -339,7 +339,7 @@ async function sendTurn(blob, mime, recordingInfo) {
     upload: res.upload, roundtrip: res.roundtrip, recording: recordingInfo,
     transcription: t.transcription_seconds, generation: t.generation_seconds,
     synthesis: t.synthesis_seconds, server: t.total_seconds,
-    musetalk: avt.musetalk_render_seconds, avatar: avt.avatar_seconds,
+    musetalk: avt.musetalk_render_seconds, avatar: avt.avatar_seconds, queue: t.queue_seconds,
   };
   const turn = { user: data.transcript, assistant: data.response, timings, avatarStatus: av.status };
   state.turns.push(turn);

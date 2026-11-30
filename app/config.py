@@ -58,6 +58,16 @@ class Settings:
     musetalk_api_key: str
     avatar_video_ttl_minutes: float
     avatars_dir: Path
+    # Concurrency (app/orchestrator/limits.py). Turns beyond max_active_turns get HTTP 429;
+    # admitted turns wait up to stage_queue_timeout_seconds for a free slot per service.
+    max_active_turns: int
+    stage_limit_whisper: int
+    stage_limit_qwen: int
+    stage_limit_kokoro: int
+    stage_limit_musetalk: int
+    stage_queue_timeout_seconds: float
+    # A turn that cannot get an avatar slot in time continues voice-only.
+    avatar_queue_timeout_seconds: float
 
     @property
     def hf_cache_dir(self) -> Path:
@@ -97,4 +107,13 @@ class Settings:
             musetalk_api_key=env("MUSETALK_API_KEY", ""),
             avatar_video_ttl_minutes=float(env("AVATAR_VIDEO_TTL_MINUTES", "60")),
             avatars_dir=Path(env("AVATARS_DIR", "avatars")),
+            # Defaults suit the CPU laptop (one call per model at a time, as before);
+            # compose.gpu.yaml raises them for the L40.
+            max_active_turns=int(env("MAX_ACTIVE_TURNS", "4")),
+            stage_limit_whisper=int(env("STAGE_LIMIT_WHISPER", "1")),
+            stage_limit_qwen=int(env("STAGE_LIMIT_QWEN", "1")),
+            stage_limit_kokoro=int(env("STAGE_LIMIT_KOKORO", "1")),
+            stage_limit_musetalk=int(env("STAGE_LIMIT_MUSETALK", "1")),
+            stage_queue_timeout_seconds=float(env("STAGE_QUEUE_TIMEOUT_SECONDS", "120")),
+            avatar_queue_timeout_seconds=float(env("AVATAR_QUEUE_TIMEOUT_SECONDS", "60")),
         )

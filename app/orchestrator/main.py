@@ -14,7 +14,7 @@ import time
 import uuid
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -29,9 +29,17 @@ from ..services import InvalidInputError, ServiceUnavailableError
 from ..services.voice import process_voice
 from . import avatar
 from .clients import KokoroClient, QwenClient, VllmQwenClient, WhisperClient
+from .limits import StageBusy, StageLimiter
 
 AUDIO_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_\-]+\.wav$")
 ERROR_STATUS = {"invalid_input": 422, "unavailable": 503, "failed": 502}
+# Client methods that run inside a stage slot (one model call each).
+LIMITED_METHODS = {
+    "whisper": ("transcribe",),
+    "qwen": ("generate", "generate_with_metrics"),
+    "kokoro": ("synthesize_wav",),
+}
+BUSY_RETRY_AFTER_SECONDS = 5
 STATIC_DIR = Path(__file__).parent / "static"
 HISTORY_ADAPTER = TypeAdapter(list[ChatMessage])
 
@@ -84,9 +92,18 @@ async def lifespan(app: FastAPI):
     else:
         app.state.qwen = QwenClient("qwen", settings.qwen_url, timeout)
     app.state.kokoro = KokoroClient("kokoro", settings.kokoro_url, timeout)
-    # One conversation turn at a time: the CPU models would only queue anyway,
-    # and overlapping turns would interleave conversation history.
-    app.state.turn_lock = threading.Lock()
+    # Several turns at once (each browser sends its own history, so turns never share
+    # state): a cap on active turns plus a concurrency limit per model service.
+    app.state.limiter = StageLimiter(
+        {
+            "whisper": settings.stage_limit_whisper,
+            "qwen": settings.stage_limit_qwen,
+            "kokoro": settings.stage_limit_kokoro,
+            "musetalk": settings.stage_limit_musetalk,
+        },
+        max_active_turns=settings.max_active_turns,
+        queue_timeout=settings.stage_queue_timeout_seconds,
+    )
     # MuseTalk avatar (remote GPU service); disabled unless MUSETALK_ENABLED=true.
     app.state.musetalk = avatar.MuseTalkClient(settings)
     app.state.avatar_store = avatar.AvatarStore(settings.output_dir / "avatar_videos", settings.avatar_video_ttl_minutes)
@@ -134,10 +151,51 @@ def _record_turn(perf: PerfLog, voice_timings: dict, avatar_result: dict | None,
     perf.add("conversation_turn", total_seconds)
 
 
-def _render_avatar(state, wav: bytes, wanted: bool) -> dict:
+def _render_avatar(state, wav: bytes, wanted: bool, waits: dict[str, float] | None = None, avatar_id: str | None = None) -> dict:
+    """MuseTalk render inside the avatar slot. If no slot frees up within
+    AVATAR_QUEUE_TIMEOUT_SECONDS the turn continues voice-only (never fails)."""
     if not wanted:
         return {"status": "off"}
-    return avatar.render(state.musetalk, state.avatar_store, state.settings, wav)
+    if not state.settings.musetalk_enabled:
+        return {"status": "disabled"}
+    try:
+        with state.limiter.stages["musetalk"].slot(state.settings.avatar_queue_timeout_seconds) as waited:
+            if waits is not None:
+                waits["musetalk"] = waited
+            return avatar.render(state.musetalk, state.avatar_store, state.settings, wav, avatar_id)
+    except StageBusy:
+        return {
+            "avatar_id": avatar_id or state.settings.musetalk_avatar_id,
+            "status": "unavailable",
+            "busy": True,
+            "error": "The avatar renderer is busy with other users, so this reply is voice only.",
+        }
+
+
+def _admit(stack: ExitStack, state) -> None:
+    """Enter the turn gate or refuse with 429 + Retry-After (never waits)."""
+    try:
+        stack.enter_context(state.limiter.turns.enter())
+    except StageBusy as error:
+        raise HTTPException(
+            status_code=429,
+            detail="Stella is busy with other conversations. Please try again in a few seconds.",
+            headers={"Retry-After": str(BUSY_RETRY_AFTER_SECONDS)},
+        ) from error
+
+
+def _proxy(state, name: str, waits: dict[str, float] | None = None):
+    """The service client for `name`, with its model calls running inside a stage slot."""
+    return state.limiter.proxy(getattr(state, name), name, LIMITED_METHODS[name], {} if waits is None else waits)
+
+
+def _proxies(state, waits: dict[str, float]):
+    """Whisper, Qwen3 and Kokoro clients whose model calls run inside stage slots."""
+    return tuple(_proxy(state, name, waits) for name in ("whisper", "qwen", "kokoro"))
+
+
+def _queue_timings(waits: dict[str, float]) -> dict:
+    return {"queue_seconds": round(sum(waits.values()), 3), "queue": {k: round(v, 3) for k, v in waits.items()}}
 
 
 @app.get("/health")
@@ -166,7 +224,7 @@ def health(request: Request):
 def whisper_transcribe(request: Request, file: UploadFile = File(...)):
     started_at = time.perf_counter()
     with saved_upload(file, request.app.state.settings.max_upload_mb) as audio_path:
-        transcript, seconds = _call(request.app.state.whisper.transcribe, audio_path)
+        transcript, seconds = _call(_proxy(request.app.state, "whisper").transcribe, audio_path)
     request.app.state.perf.add("whisper", seconds)
     return {
         "transcript": transcript,
@@ -181,7 +239,7 @@ def qwen_generate(request: Request, body: GenerateRequest):
     started_at = time.perf_counter()
     history = [message.model_dump() for message in body.history] if body.history else None
     result = _call(
-        request.app.state.qwen.generate_with_metrics, body.prompt, body.system_prompt, body.max_new_tokens, history
+        _proxy(request.app.state, "qwen").generate_with_metrics, body.prompt, body.system_prompt, body.max_new_tokens, history
     )
     perf = request.app.state.perf
     perf.add("qwen", result["generation_seconds"])
@@ -203,7 +261,7 @@ def qwen_generate(request: Request, body: GenerateRequest):
 @app.post("/api/kokoro/synthesize")
 def kokoro_synthesize(request: Request, body: SynthesizeRequest):
     started_at = time.perf_counter()
-    wav, duration, seconds = _call(request.app.state.kokoro.synthesize_wav, body.text, body.voice, body.speed)
+    wav, duration, seconds = _call(_proxy(request.app.state, "kokoro").synthesize_wav, body.text, body.voice, body.speed)
     request.app.state.perf.add("kokoro", seconds)
     name = _save_wav(request, "kokoro", wav)
     return {
@@ -226,24 +284,29 @@ def voice_process(
     inside each service; total_seconds is end-to-end wall time in the orchestrator."""
     started_at = time.perf_counter()
     state = request.app.state
-    # Fail fast before spending time on Whisper if a later stage is down.
-    for client in (state.whisper, state.qwen, state.kokoro):
-        _call(client.ensure_ready)
+    waits: dict[str, float] = {}
+    with ExitStack() as admission:
+        _admit(admission, state)
+        # Fail fast before spending time on Whisper if a later stage is down.
+        for client in (state.whisper, state.qwen, state.kokoro):
+            _call(client.ensure_ready)
 
-    with saved_upload(file, state.settings.max_upload_mb) as audio_path:
-        result = process_voice(
-            audio_path, state.whisper, state.qwen, state.kokoro,
-            max_new_tokens=max_new_tokens, voice=voice, speed=speed,
-        )
+        with saved_upload(file, state.settings.max_upload_mb) as audio_path:
+            result = process_voice(
+                audio_path, *_proxies(state, waits),
+                max_new_tokens=max_new_tokens, voice=voice, speed=speed,
+            )
 
-    body = {"transcript": result.transcript, "response": result.response, "timings": _round(result.timings)}
-    if result.failed_stage:
-        body.update(failed_stage=result.failed_stage, error=result.error)
-        return JSONResponse(body, status_code=ERROR_STATUS[result.error_kind])
+        body = {"transcript": result.transcript, "response": result.response, "timings": _round(result.timings)}
+        if result.failed_stage:
+            body.update(failed_stage=result.failed_stage, error=result.error)
+            body["timings"].update(_queue_timings(waits))
+            return JSONResponse(body, status_code=ERROR_STATUS[result.error_kind])
 
-    name = _save_wav(request, "voice", result.wav)
-    body.update(_audio_fields(name), audio_duration_seconds=round(result.audio_duration_seconds, 3))
-    body["avatar"] = _render_avatar(state, result.wav, avatar_video)
+        name = _save_wav(request, "voice", result.wav)
+        body.update(_audio_fields(name), audio_duration_seconds=round(result.audio_duration_seconds, 3))
+        body["avatar"] = _render_avatar(state, result.wav, avatar_video, waits)
+    body["timings"].update(_queue_timings(waits))
     body["timings"]["total_seconds"] = round(time.perf_counter() - started_at, 3)
     return body
 
@@ -277,21 +340,18 @@ def conversation_turn(
     keep = state.settings.conversation_history_messages
     recent = [turn.model_dump() for turn in turns[-keep:]] if keep > 0 else []
 
-    if not state.turn_lock.acquire(blocking=False):
-        raise HTTPException(status_code=429, detail="Another conversation turn is still being processed.")
-    try:
+    waits: dict[str, float] = {}
+    with ExitStack() as admission:
+        _admit(admission, state)
         for client in (state.whisper, state.qwen, state.kokoro):
             _call(client.ensure_ready)
         with saved_upload(file, state.settings.max_upload_mb) as audio_path:
             result = process_voice(
-                audio_path, state.whisper, state.qwen, state.kokoro,
+                audio_path, *_proxies(state, waits),
                 max_new_tokens=max_new_tokens or state.settings.conversation_max_new_tokens,
                 voice=voice, history=recent,
             )
-        # Still inside the lock: one GPU render at a time, in turn order.
-        avatar_result = None if result.failed_stage else _render_avatar(state, result.wav, avatar_video)
-    finally:
-        state.turn_lock.release()
+        avatar_result = None if result.failed_stage else _render_avatar(state, result.wav, avatar_video, waits)
 
     body = {
         "transcript": result.transcript,
@@ -299,6 +359,7 @@ def conversation_turn(
         "history_messages_used": len(recent),
         "timings": _round(result.timings),
     }
+    body["timings"].update(_queue_timings(waits))
     if result.failed_stage:
         body.update(failed_stage=result.failed_stage, error=result.error, no_speech=result.no_speech)
         return JSONResponse(body, status_code=ERROR_STATUS[result.error_kind])
@@ -368,6 +429,8 @@ def system_status(request: Request):
         "services": services,
         "gpu": gpu,
         "performance": state.perf.summary(),
+        # Active turns and per-service slots right now (running / waiting / limit).
+        "load": state.limiter.snapshot(),
     }
 
 
@@ -420,7 +483,7 @@ def avatar_generate(request: Request, file: UploadFile = File(...), avatar_id: s
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
-    result = avatar.render(state.musetalk, state.avatar_store, settings, wav, avatar_id)
+    result = _render_avatar(state, wav, True, avatar_id=avatar_id)
     if result.get("status") == "ready":
         state.perf.add("musetalk", (result.get("timings") or {}).get("musetalk_render_seconds"))
     result["audio_duration_seconds"] = round(duration, 3)

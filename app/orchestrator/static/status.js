@@ -148,14 +148,27 @@
     card.replaceChildren(...nodes);
   }
 
+  // Current load: active turns and per-service slots (running / waiting / limit).
+  function loadList(load) {
+    if (!load || !load.stages) return null;
+    const pairs = [["Active turns", `${load.turns.active} of ${load.turns.limit}`]];
+    for (const [key, title] of SERVICES) {
+      const s = load.stages[key];
+      if (s) pairs.push([title, `${s.running}/${s.limit} running · ${s.waiting} waiting`]);
+    }
+    return list(pairs);
+  }
+
   function perfCard(data) {
     const card = $("sys-perf");
     const head = el("header");
     head.append(el("strong", "", "Recent processing times"), el("span", "hint", "last 20 runs, since orchestrator start"));
     const perf = data.performance || {};
     const rows = STAGES.filter(([key]) => perf[key]);
+    const load = loadList(data.load);
+    const loadNodes = load ? [el("p", "gpu-name", "Load now"), load] : [];
     if (!rows.length) {
-      card.replaceChildren(head, el("p", "hint", "No runs yet. Use the AI Lab or Stella Chat."));
+      card.replaceChildren(head, ...loadNodes, el("p", "hint", "No runs yet. Use the AI Lab or Stella Chat."));
       return;
     }
     const table = el("table", "perf");
@@ -168,7 +181,7 @@
       for (const v of [label, secs(p.last_seconds), secs(p.avg_seconds), secs(p.min_seconds), secs(p.max_seconds), p.count]) tr.append(el("td", "", v));
       table.append(tr);
     }
-    card.replaceChildren(head, table, el("p", "hint", "Browser-side latency (upload, stop → playback) is shown under Stella Chat → Last turn."));
+    card.replaceChildren(head, ...loadNodes, table, el("p", "hint", "Browser-side latency (upload, stop → playback) is shown under Stella Chat → Last turn."));
   }
 
   function render(data) {

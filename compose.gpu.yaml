@@ -217,6 +217,16 @@ services:
       MUSETALK_API_KEY: ${MUSETALK_API_KEY:-}
       AVATAR_VIDEO_TTL_MINUTES: ${AVATAR_VIDEO_TTL_MINUTES:-60}
       AVATARS_DIR: /app/avatars
+      # Concurrency (app/orchestrator/limits.py). Turns beyond MAX_ACTIVE_TURNS get HTTP 429;
+      # admitted turns queue per service. Whisper, Kokoro and MuseTalk each process one
+      # request at a time internally; keep STAGE_LIMIT_QWEN equal to VLLM_MAX_NUM_SEQS.
+      MAX_ACTIVE_TURNS: ${MAX_ACTIVE_TURNS:-8}
+      STAGE_LIMIT_WHISPER: ${STAGE_LIMIT_WHISPER:-1}
+      STAGE_LIMIT_QWEN: ${STAGE_LIMIT_QWEN:-4}
+      STAGE_LIMIT_KOKORO: ${STAGE_LIMIT_KOKORO:-1}
+      STAGE_LIMIT_MUSETALK: ${STAGE_LIMIT_MUSETALK:-1}
+      STAGE_QUEUE_TIMEOUT_SECONDS: ${STAGE_QUEUE_TIMEOUT_SECONDS:-120}
+      AVATAR_QUEUE_TIMEOUT_SECONDS: ${AVATAR_QUEUE_TIMEOUT_SECONDS:-60}
     volumes:
       - ./output:/app/output
       - ./avatars:/app/avatars:ro
