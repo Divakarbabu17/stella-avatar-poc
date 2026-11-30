@@ -1,2 +1,4 @@
 # Orchestrator: calls the model services over HTTP. No ML packages.
 httpx==0.28.1
+# GET /metrics (Prometheus text format); pure Python, no ML.
+prometheus-client==0.21.1

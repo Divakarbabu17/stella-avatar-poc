@@ -18,7 +18,7 @@ from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import TypeAdapter, ValidationError
 
@@ -30,6 +30,7 @@ from ..services.voice import process_voice
 from . import avatar, profiles
 from .clients import KokoroClient, QwenClient, VllmQwenClient, WhisperClient
 from .limits import StageBusy, StageLimiter
+from .metrics import Metrics
 
 AUDIO_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_\-]+\.wav$")
 ERROR_STATUS = {"invalid_input": 422, "unavailable": 503, "failed": 502}
@@ -94,6 +95,7 @@ async def lifespan(app: FastAPI):
     app.state.kokoro = KokoroClient("kokoro", settings.kokoro_url, timeout)
     # Several turns at once (each browser sends its own history, so turns never share
     # state): a cap on active turns plus a concurrency limit per model service.
+    app.state.metrics = Metrics()
     app.state.limiter = StageLimiter(
         {
             "whisper": settings.stage_limit_whisper,
@@ -103,7 +105,9 @@ async def lifespan(app: FastAPI):
         },
         max_active_turns=settings.max_active_turns,
         queue_timeout=settings.stage_queue_timeout_seconds,
+        on_wait=app.state.metrics.observe_wait,
     )
+    app.state.metrics.watch(app.state.limiter.snapshot)
     # MuseTalk avatar (remote GPU service); disabled unless MUSETALK_ENABLED=true.
     app.state.musetalk = avatar.MuseTalkClient(settings)
     app.state.avatar_store = avatar.AvatarStore(settings.output_dir / "avatar_videos", settings.avatar_video_ttl_minutes)
@@ -143,13 +147,21 @@ def _round(timings: dict[str, float]) -> dict[str, float]:
     return {key: round(value, 3) for key, value in timings.items()}
 
 
-def _record_turn(perf: PerfLog, voice_timings: dict, avatar_result: dict | None, total_seconds: float) -> None:
-    perf.add("whisper", voice_timings.get("transcription_seconds"))
-    perf.add("qwen", voice_timings.get("generation_seconds"))
-    perf.add("kokoro", voice_timings.get("synthesis_seconds"))
+def _observe(state, stage: str, seconds) -> None:
+    """One model call's time: System status panel (recent runs) and /metrics."""
+    state.perf.add(stage, seconds)
+    state.metrics.observe_stage(stage, seconds)
+
+
+def _record_turn(state, voice_timings: dict, avatar_result: dict | None, total_seconds: float) -> None:
+    _observe(state, "whisper", voice_timings.get("transcription_seconds"))
+    _observe(state, "qwen", voice_timings.get("generation_seconds"))
+    _observe(state, "kokoro", voice_timings.get("synthesis_seconds"))
     if avatar_result and avatar_result.get("status") == "ready":
-        perf.add("musetalk", (avatar_result.get("timings") or {}).get("musetalk_render_seconds"))
-    perf.add("conversation_turn", total_seconds)
+        _observe(state, "musetalk", (avatar_result.get("timings") or {}).get("musetalk_render_seconds"))
+    state.perf.add("conversation_turn", total_seconds)
+    state.metrics.turns.labels("ok").inc()
+    state.metrics.turn_seconds.observe(total_seconds)
 
 
 def _render_avatar(state, wav: bytes, wanted: bool, waits: dict[str, float] | None = None, avatar_id: str | None = None) -> dict:
@@ -163,14 +175,16 @@ def _render_avatar(state, wav: bytes, wanted: bool, waits: dict[str, float] | No
         with state.limiter.stages["musetalk"].slot(state.settings.avatar_queue_timeout_seconds) as waited:
             if waits is not None:
                 waits["musetalk"] = waited
-            return avatar.render(state.musetalk, state.avatar_store, state.settings, wav, avatar_id)
+            result = avatar.render(state.musetalk, state.avatar_store, state.settings, wav, avatar_id)
     except StageBusy:
-        return {
+        result = {
             "avatar_id": avatar_id or state.settings.musetalk_avatar_id,
             "status": "unavailable",
             "busy": True,
             "error": "The avatar renderer is busy with other users, so this reply is voice only.",
         }
+    state.metrics.observe_avatar(result)
+    return result
 
 
 def _resolve_avatar(settings, requested: str | None) -> tuple[str, "profiles.AvatarProfile | None"]:
@@ -193,6 +207,7 @@ def _admit(stack: ExitStack, state) -> None:
     try:
         stack.enter_context(state.limiter.turns.enter())
     except StageBusy as error:
+        state.metrics.busy.inc()
         raise HTTPException(
             status_code=429,
             detail="Stella is busy with other conversations. Please try again in a few seconds.",
@@ -236,12 +251,19 @@ def health(request: Request):
     }
 
 
+@app.get("/metrics", include_in_schema=False)
+def metrics(request: Request):
+    """Prometheus metrics (see app/orchestrator/metrics.py)."""
+    body, content_type = request.app.state.metrics.render()
+    return Response(content=body, media_type=content_type)
+
+
 @app.post("/api/whisper/transcribe")
 def whisper_transcribe(request: Request, file: UploadFile = File(...)):
     started_at = time.perf_counter()
     with saved_upload(file, request.app.state.settings.max_upload_mb) as audio_path:
         transcript, seconds = _call(_proxy(request.app.state, "whisper").transcribe, audio_path)
-    request.app.state.perf.add("whisper", seconds)
+    _observe(request.app.state, "whisper", seconds)
     return {
         "transcript": transcript,
         "timings": _round({"transcription_seconds": seconds, "total_seconds": time.perf_counter() - started_at}),
@@ -258,7 +280,7 @@ def qwen_generate(request: Request, body: GenerateRequest):
         _proxy(request.app.state, "qwen").generate_with_metrics, body.prompt, body.system_prompt, body.max_new_tokens, history
     )
     perf = request.app.state.perf
-    perf.add("qwen", result["generation_seconds"])
+    _observe(request.app.state, "qwen", result["generation_seconds"])
     perf.add("qwen_ttft", result["time_to_first_token_seconds"])
     timings = {"generation_seconds": result["generation_seconds"], "total_seconds": time.perf_counter() - started_at}
     if result["time_to_first_token_seconds"] is not None:
@@ -278,7 +300,7 @@ def qwen_generate(request: Request, body: GenerateRequest):
 def kokoro_synthesize(request: Request, body: SynthesizeRequest):
     started_at = time.perf_counter()
     wav, duration, seconds = _call(_proxy(request.app.state, "kokoro").synthesize_wav, body.text, body.voice, body.speed)
-    request.app.state.perf.add("kokoro", seconds)
+    _observe(request.app.state, "kokoro", seconds)
     name = _save_wav(request, "kokoro", wav)
     return {
         **_audio_fields(name),
@@ -394,12 +416,13 @@ def conversation_turn(
     }
     body["timings"].update(_queue_timings(waits))
     if result.failed_stage:
+        state.metrics.turns.labels("no_speech" if result.no_speech else f"failed_{result.failed_stage}").inc()
         body.update(failed_stage=result.failed_stage, error=result.error, no_speech=result.no_speech)
         return JSONResponse(body, status_code=ERROR_STATUS[result.error_kind])
 
     body["timings"]["voice_seconds"] = body["timings"].pop("total_seconds")
     body["timings"]["total_seconds"] = round(time.perf_counter() - started_at, 3)
-    _record_turn(state.perf, result.timings, avatar_result, body["timings"]["total_seconds"])
+    _record_turn(state, result.timings, avatar_result, body["timings"]["total_seconds"])
     body.update(
         audio_mime="audio/wav",
         audio_base64=base64.b64encode(result.wav).decode("ascii"),
@@ -522,7 +545,7 @@ def avatar_generate(request: Request, file: UploadFile = File(...), avatar_id: s
 
     result = _render_avatar(state, wav, True, avatar_id=avatar_id)
     if result.get("status") == "ready":
-        state.perf.add("musetalk", (result.get("timings") or {}).get("musetalk_render_seconds"))
+        _observe(state, "musetalk", (result.get("timings") or {}).get("musetalk_render_seconds"))
     result["audio_duration_seconds"] = round(duration, 3)
     return JSONResponse(result, status_code=AVATAR_HTTP_STATUS.get(result["status"], 502))
 
