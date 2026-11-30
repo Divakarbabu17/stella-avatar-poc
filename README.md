@@ -179,7 +179,9 @@ The most important ones:
 | `QWEN_MODEL`, `WHISPER_MODEL`, `KOKORO_VOICE` | Which models and voice to use |
 | `QWEN_SYSTEM_PROMPT` | Stella's personality (empty = built-in default) |
 | `CONVERSATION_HISTORY_MESSAGES`, `CONVERSATION_MAX_NEW_TOKENS` | How much history Qwen3 sees; reply length cap |
-| `MUSETALK_ENABLED`, `MUSETALK_AVATAR_ID` | Avatar on/off; which `avatars/<id>/` folder to use |
+| `MUSETALK_ENABLED`, `MUSETALK_AVATAR_ID` | Avatar on/off; the default `avatars/<id>/` folder (users can pick others in the page) |
+| `MAX_ACTIVE_TURNS`, `STAGE_LIMIT_*`, `STAGE_QUEUE_TIMEOUT_SECONDS`, `AVATAR_QUEUE_TIMEOUT_SECONDS` | Several users at once: how many turns run together, how many calls each model service gets at once, how long a turn waits (see below) |
+| `STELLA_AUTH_USERS` | Optional sign-in (GPU mode); see `.env.gpu.example` |
 | `VLLM_GPU_MEMORY_UTILIZATION` | vLLM's fixed share of GPU memory (GPU mode) |
 | `QWEN_API_KEY`, `MUSETALK_API_KEY` | Shared keys between the orchestrator and the model services (GPU mode) |
 | `STELLA_TLS_CERTFILE`, `STELLA_TLS_KEYFILE` | Optional HTTPS for the UI (GPU mode) |
@@ -189,6 +191,32 @@ The most important ones:
 [avatars/stella/README.md](avatars/stella/README.md). Use only footage of a person
 who has consented to being used as Stella.
 
+**Avatars and voices:** each `avatars/<id>/profile.json` fixes that avatar's Kokoro
+voice (a male avatar gets a male voice), speed and optional persona. Users choose an
+avatar in Stella Chat, never a voice; see [avatars/stella/README.md](avatars/stella/README.md).
+
+### Several users at once
+
+Each browser sends its own conversation history, so turns from different users
+share no state and run in parallel:
+
+- Up to `MAX_ACTIVE_TURNS` turns run together. Beyond that a user gets "Stella is
+  busy, try again in a few seconds" (HTTP 429 with `Retry-After`).
+- Each model service gets at most `STAGE_LIMIT_<SERVICE>` calls at once; further
+  calls wait in a queue (up to `STAGE_QUEUE_TIMEOUT_SECONDS`). Whisper, Kokoro and
+  MuseTalk process one request at a time internally; vLLM batches up to
+  `VLLM_MAX_NUM_SEQS`, so keep `STAGE_LIMIT_QWEN` equal to it.
+- A turn that waits longer than `AVATAR_QUEUE_TIMEOUT_SECONDS` for MuseTalk gets a
+  voice-only reply instead of failing.
+- Queue time is shown per turn ("Waiting in queue"), the live load in System status,
+  and everything in Prometheus format at `GET /metrics`.
+
+Measure capacity with the load test (run it on the GPU server):
+
+```
+python tests/load_test.py --audio samples/question.wav --users 1,2,4,8 --turns 3 --avatar
+```
+
 ## Repository layout
 
 ```text
@@ -197,15 +225,19 @@ app/
   services/                      model logic: whisper, qwen, kokoro, voice pipeline
   servers/                       one FastAPI app per model container (+ /health, /gpu)
   orchestrator/
-    main.py                      public API, pipeline, System status
+    main.py                      public API, pipeline, System status, /metrics
     clients.py                   HTTP clients (Whisper, Qwen3 transformers/vLLM, Kokoro)
     avatar.py                    MuseTalk client and video store
+    profiles.py                  avatar profiles (voice per avatar)
+    limits.py                    concurrency: active-turn cap, per-service queues
+    metrics.py                   Prometheus metrics
+    auth.py                      optional sign-in (HTTP Basic, hashed passwords)
     serve.py                     HTTP/HTTPS launcher (GPU mode)
     static/                      UI: index.html, app.js (Stella Chat), lab.js (AI Lab), status.js
   main.py qwen.py kokoro.py pipeline.py   debugging CLIs
 musetalk/                        MuseTalk 1.5 service: CUDA Dockerfile, service code, weight download
-avatars/stella/                  avatar reference (not in Git) + instructions
-tests/                           contract stubs for MuseTalk and vLLM (test doubles)
+avatars/stella/                  avatar reference (not in Git), profile.json (voice) + instructions
+tests/                           orchestrator tests (pytest), load_test.py, contract stubs for MuseTalk and vLLM
 requirements/                    pinned dependencies per service
 Dockerfile                       orchestrator, whisper, qwen, kokoro, cli images (CPU default, CUDA via build args)
 compose.yaml                     CPU laptop / mixed GPU host
@@ -219,6 +251,7 @@ DEPLOY_GPU.md                    GPU server deployment guide
 |---|---|
 | **Tested on the CPU laptop** | Browser recordings (webm/opus, ogg/opus) transcribed; 3-turn conversations with history; every individual endpoint; the AI Lab panels; avatar disabled/unreachable/unauthorised paths (the voice reply always arrives); the full avatar success path against a MuseTalk stand-in (MP4 served with range support, H.264 + AAC, deleted on the GPU side) |
 | **Test doubles** | [`tests/musetalk_contract_stub.py`](tests/musetalk_contract_stub.py) and [`tests/vllm_contract_stub.py`](tests/vllm_contract_stub.py) implement the service contracts, so the orchestrator can be tested without a GPU |
+| **Automated orchestrator tests** | `python -m pytest tests` (needs only `requirements/api.txt`, `requirements/orchestrator.txt` and pytest): concurrency limits and queues, busy refusals, voice-only avatar fallback, avatar profiles and voice binding, sign-in, metrics, the load-test script. They use fake model services, so they say nothing about real model speed |
 | **Still needs the GPU server** | All GPU inference; MuseTalk build, avatar preparation and real lip-sync quality; VRAM and latency measurements; the complete pipeline with a real avatar |
 
 Measured on the CPU laptop (warm models): Whisper 3–6 s, Qwen3 3–6 s, Kokoro 2–5 s,
@@ -228,17 +261,18 @@ needs an NVIDIA GPU.
 ## Limitations
 
 - **No streaming yet.** The reply and video arrive when complete; the avatar adds its render time on top of the voice turn.
-- **One conversation at a time.** Overlapping turns get HTTP 429; MuseTalk renders one video at a time.
-- **No login on the UI.** It is bound to localhost by default; expose it only on a trusted network.
+- **Capacity not yet measured.** Several users can talk at once, but Whisper, Kokoro and MuseTalk each still process one request at a time, so turns queue behind each other. How many users the L40 serves comes from the load test on the server.
+- **Sign-in is basic.** Optional HTTP Basic users from `.env` (off by default; use it only with HTTPS). Single sign-on through the customer's identity provider comes in phase 2.
 - **MuseTalk's pinned stack** (PyTorch 2.0.1 + CUDA 11.8) does not support RTX 50-series / Blackwell GPUs. It renders the face at 256 × 256, so reference quality matters.
 - **Conversation history lives in the browser tab** (sessionStorage), not on the server.
 
 ## Roadmap
 
-1. Validate the all-GPU deployment on the target server: VRAM, latency, avatar quality.
-2. Real-time conversation over LiveKit/WebRTC: streaming LLM → speech by sentence, streaming avatar frames, voice activity detection and interruption.
-3. Authentication, server-side sessions, and concurrent users.
-4. Integration with the Stella application.
+See the architecture proposal for the full plan. In short:
+
+1. **Phase 1 (this branch):** concurrent users, avatar profiles with matching voices, basic sign-in, metrics, load test. Still to do on the GPU server: baseline measurements and the load test, then tuning `VLLM_MAX_NUM_SEQS` and the stage limits.
+2. **Phase 2:** server-side sessions, asynchronous jobs with progress events, Go platform services, gateway and the customer's identity provider.
+3. **Phase 3:** model serving optimisation. **Phase 4:** more GPU servers. **Phase 5:** real-time conversation over LiveKit. **Phase 6:** Kubernetes.
 
 ## Debugging CLIs
 

@@ -281,7 +281,7 @@ curl -s -F "file=@$WAV" -F "history=[]" http://127.0.0.1:8000/api/conversation/t
   | python3 -c "import json,sys; d=json.load(sys.stdin); print(d['transcript'], '|', d['response'], '|', d['avatar']['status'], d['timings'])"
 ```
 
-**Browser:** the UI listens on `127.0.0.1:8000` only, because it has no authentication. Open
+**Browser:** the UI listens on `127.0.0.1:8000` only by default, because sign-in is off unless `STELLA_AUTH_USERS` is set (step 9). Open
 http://localhost:8000 on AI1 itself (e.g. over RDP), or forward the port:
 `ssh -N -L 8000:127.0.0.1:8000 <user>@AI1`. Browsers allow the microphone only on `localhost`
 or `https://`, so `http://<AI1-ip>:8000` would not get mic access even if published.
@@ -340,6 +340,35 @@ The stopped services show **not reachable** in System status, and their AI Lab p
 5. **Fallback test:** `docker compose -f compose.gpu.yaml stop musetalk`, then ask again. Stella should answer with voice only, plus an "Avatar video unavailable" notice. Bring it back with `start musetalk`; it re-prepares the avatar (see its log).
 6. Record per-turn timings and the GPU card's peak VRAM in the step 6 table.
 
+### Avatars and voices
+1. The **Avatar** list in Stella Chat shows every `avatars/<id>/` folder with a valid `profile.json`; the voice next to it comes from that profile. Users cannot pick a voice for an avatar that has a profile.
+2. The orchestrator log lists each avatar's voice at startup, and says why an avatar is not offered: `docker compose -f compose.gpu.yaml logs orchestrator | grep -i avatar`.
+3. With `HF_HUB_OFFLINE=1`, download every voice named in a profile first (command in `avatars/stella/README.md`).
+4. An avatar other than `MUSETALK_AVATAR_ID` is prepared by MuseTalk on its first use (about as long as the first start, ~100 s for Stella's clip).
+
+### Several users at once (Phase 1)
+1. Open the page in two browsers (or two PCs) and ask a question in both at about the same time. Both get answers; the second shows a **Waiting in queue** time in Last turn. System status → Recent processing times shows **Load now** (active turns, running and waiting calls per service).
+2. Record a 2–5 s spoken question and save it as `output/question.wav` (the `output` folder is mounted into the orchestrator container as `/app/output`). Run the load test **on AI1**, inside the orchestrator container (it needs only Python and httpx, which the container has):
+
+   ```powershell
+   # Windows PowerShell on AI1
+   Get-Content tests\load_test.py -Raw | docker compose -f compose.gpu.yaml exec -T orchestrator python - --audio output/question.wav --users 1,2,4,8 --turns 3 --avatar --output output/load_test.json
+   ```
+
+   ```bash
+   # bash
+   docker compose -f compose.gpu.yaml exec -T orchestrator python - --audio output/question.wav --users 1,2,4,8 --turns 3 --avatar --output output/load_test.json < tests/load_test.py
+   ```
+
+   With sign-in on, add `-e STELLA_PASSWORD=<password>` after `exec -T` and `--user <name>` after `--audio ...`. With HTTPS on, add `--url https://localhost:8000 --insecure`.
+
+   It prints, per concurrency level: successful turns, busy refusals (429), errors, latency p50/p95, queue time, turns per minute, peak GPU memory, and MuseTalk render seconds per second of speech. The full results land in `output/load_test.json` on the host.
+3. Record the results in the step 6 table. Then tune, one change at a time, re-running the load test after each:
+   - `VLLM_MAX_NUM_SEQS` and `STAGE_LIMIT_QWEN` together (they should match);
+   - `MAX_ACTIVE_TURNS` (how many users are let in before "busy");
+   - `AVATAR_QUEUE_TIMEOUT_SECONDS` (how long a turn waits for MuseTalk before answering voice-only).
+4. Prometheus metrics are at `http://localhost:8000/metrics` (with sign-in on, scrape with the same user and password).
+
 ## 9. HTTPS (optional: microphone from other machines)
 
 Browsers allow the microphone only on `https://` or `http://localhost`. To let testers open the UI from their own PCs without an SSH tunnel:
@@ -363,7 +392,7 @@ STELLA_BIND_ADDRESS=0.0.0.0
 Then run `docker compose -f compose.gpu.yaml up -d --no-build orchestrator` and open `https://<AI1>:8000`.
 
 - Browsers warn about a self-signed certificate. To remove the warning on Windows clients, import `stella.crt` into the trusted root store: `Import-Certificate -FilePath stella.crt -CertStoreLocation Cert:\CurrentUser\Root`.
-- **The page still has no login.** Only expose it on a trusted internal network, and restrict port 8000 in the Windows firewall to the testers' addresses.
+- **Turn on sign-in before exposing the page.** Create one entry per tester with `docker compose -f compose.gpu.yaml run --rm --no-deps orchestrator python -m app.orchestrator.auth <name>` and put the printed lines, comma-separated, in `STELLA_AUTH_USERS` in `.env`. The browser then asks for a user name and password. Still expose it only on a trusted internal network, and restrict port 8000 in the Windows firewall to the testers' addresses.
 - If Docker's Linux engine runs inside WSL2 with NAT networking, a published port may be reachable only from AI1 itself. Use WSL "mirrored" networking or a `netsh interface portproxy` rule for LAN access.
 
 ## 10. Operations
@@ -398,4 +427,4 @@ All services use `restart: unless-stopped`.
 8. **Startup dependency.** If `qwen` (vLLM) fails to become healthy, `whisper`, `kokoro` and `musetalk` are not started (intended: vLLM must claim its memory first). The orchestrator still starts and reports what is missing.
 9. **GPU metrics in the UI** need `nvidia-smi` inside the whisper or kokoro container. `NVIDIA_DRIVER_CAPABILITIES=compute,utility` is set for that; under WSL2 it is looked up in `/usr/lib/wsl/lib`. If it is still missing, the GPU card says so; use `nvidia-smi` on the host instead. Per-container VRAM is PyTorch-reserved memory (plus ~0.3–0.5 GB of CUDA context each), and for vLLM its configured budget, not a per-process measurement.
 10. **Qwen3 timing figures** (time to first token, tokens/s) are measured by the orchestrator over the internal Docker network while it reads vLLM's stream. They include a few milliseconds of network overhead.
-11. **Unchanged limits:** one conversation turn at a time; the avatar video is rendered after the full reply (no streaming); no authentication on the UI.
+11. **Remaining limits:** several users can talk at once, but Whisper, Kokoro and MuseTalk each still process one request at a time, so turns queue (capacity comes from the load test). The avatar video is rendered after the full reply (no streaming). Sign-in is basic (HTTP Basic users in `.env`) until phase 2.

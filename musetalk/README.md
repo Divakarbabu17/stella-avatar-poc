@@ -141,7 +141,7 @@ https://drive.google.com/file/d/154JgKpzCPW82qINcVieuPH3fZ2e0P812 into
   by other containers on the Compose network. The browser never talks to it;
   the orchestrator downloads each MP4, deletes it on the service and serves its
   own copy at `/api/avatar/videos/<id>.mp4`.
-- The orchestrator stays bound to `127.0.0.1:8000` and has no authentication.
+- The orchestrator stays bound to `127.0.0.1:8000` by default; its sign-in is off unless `STELLA_AUTH_USERS` is set.
   Reach it through an SSH tunnel or a private VPN, not the public internet.
 - `MUSETALK_API_KEY` is optional defence in depth inside the Compose network.
 
