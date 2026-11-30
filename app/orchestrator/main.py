@@ -8,6 +8,7 @@ output/api/; the browser conversation endpoint returns audio inline instead.
 
 import base64
 import json
+import logging
 import re
 import threading
 import time
@@ -18,6 +19,7 @@ from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import TypeAdapter, ValidationError
@@ -27,7 +29,7 @@ from ..schemas import ChatMessage, GenerateRequest, SynthesizeRequest
 from ..servers.common import saved_upload
 from ..services import InvalidInputError, ServiceUnavailableError
 from ..services.voice import process_voice
-from . import avatar, profiles
+from . import auth, avatar, profiles
 from .clients import KokoroClient, QwenClient, VllmQwenClient, WhisperClient
 from .limits import StageBusy, StageLimiter
 from .metrics import Metrics
@@ -41,6 +43,7 @@ LIMITED_METHODS = {
     "kokoro": ("synthesize_wav",),
 }
 BUSY_RETRY_AFTER_SECONDS = 5
+auth_logger = logging.getLogger("stella.auth")
 STATIC_DIR = Path(__file__).parent / "static"
 HISTORY_ADAPTER = TypeAdapter(list[ChatMessage])
 
@@ -81,6 +84,10 @@ async def lifespan(app: FastAPI):
     settings = Settings.from_env()
     timeout = settings.service_timeout_seconds
     app.state.settings = settings
+    # Fails the start on a malformed STELLA_AUTH_USERS rather than running without sign-in.
+    app.state.auth = auth.Authenticator(auth.parse_users(settings.auth_users))
+    auth_logger.info("Sign-in %s", f"required for {len(app.state.auth.users)} user(s)" if app.state.auth.enabled
+                     else "is OFF (STELLA_AUTH_USERS empty): keep the orchestrator on localhost or a trusted network")
     app.state.audio_dir = settings.output_dir / "api"
     app.state.audio_dir.mkdir(parents=True, exist_ok=True)
     app.state.whisper = WhisperClient("whisper", settings.whisper_url, timeout)
@@ -118,7 +125,26 @@ async def lifespan(app: FastAPI):
         client.close()
 
 
-app = FastAPI(title="Stella Voice Orchestrator", version="0.3.0", lifespan=lifespan)
+app = FastAPI(title="Stella Voice Orchestrator", version="0.4.0", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def require_sign_in(request: Request, call_next):
+    """HTTP Basic sign-in when STELLA_AUTH_USERS is set (app/orchestrator/auth.py)."""
+    authenticator = getattr(request.app.state, "auth", None)
+    if authenticator is None or not authenticator.enabled or request.url.path in auth.EXEMPT_PATHS:
+        return await call_next(request)
+    client = request.client.host if request.client else "unknown"
+    if authenticator.blocked(client):
+        return JSONResponse({"detail": "Too many failed sign-ins. Try again in a few minutes."}, status_code=429,
+                            headers={"Retry-After": "300"})
+    # PBKDF2 is deliberately slow: keep it off the event loop.
+    user = await run_in_threadpool(authenticator.check, request.headers.get("authorization"), client)
+    if user is None:
+        return JSONResponse({"detail": "Sign-in required."}, status_code=401,
+                            headers={"WWW-Authenticate": 'Basic realm="Stella", charset="UTF-8"'})
+    request.state.user = user
+    return await call_next(request)
 
 
 def _call(fn, *args):

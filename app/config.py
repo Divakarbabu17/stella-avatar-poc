@@ -68,6 +68,8 @@ class Settings:
     stage_queue_timeout_seconds: float
     # A turn that cannot get an avatar slot in time continues voice-only.
     avatar_queue_timeout_seconds: float
+    # Optional sign-in (app/orchestrator/auth.py): "user=pbkdf2_sha256:...,user2=...". Empty = off.
+    auth_users: str
 
     @property
     def hf_cache_dir(self) -> Path:
@@ -116,4 +118,5 @@ class Settings:
             stage_limit_musetalk=int(env("STAGE_LIMIT_MUSETALK", "1")),
             stage_queue_timeout_seconds=float(env("STAGE_QUEUE_TIMEOUT_SECONDS", "120")),
             avatar_queue_timeout_seconds=float(env("AVATAR_QUEUE_TIMEOUT_SECONDS", "60")),
+            auth_users=env("STELLA_AUTH_USERS", "").strip(),
         )

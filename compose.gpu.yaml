@@ -190,11 +190,14 @@ services:
     # HTTP by default; HTTPS when STELLA_TLS_CERTFILE/KEYFILE are set (app/orchestrator/serve.py).
     command: ["python", "-m", "app.orchestrator.serve"]
     ports:
-      # No authentication yet: localhost only by default. See DEPLOY_GPU.md before changing.
+      # Localhost only by default. Before binding wider, set STELLA_AUTH_USERS (sign-in)
+      # and HTTPS (STELLA_TLS_*). See DEPLOY_GPU.md.
       - "${STELLA_BIND_ADDRESS:-127.0.0.1}:${STELLA_PORT:-8000}:8000"
     environment:
       STELLA_TLS_CERTFILE: ${STELLA_TLS_CERTFILE:-}
       STELLA_TLS_KEYFILE: ${STELLA_TLS_KEYFILE:-}
+      # Optional sign-in: user=pbkdf2_sha256:... entries (python -m app.orchestrator.auth <user>).
+      STELLA_AUTH_USERS: ${STELLA_AUTH_USERS:-}
       # Display only (System status panel): vLLM's fixed share of GPU memory.
       VLLM_GPU_MEMORY_UTILIZATION: ${VLLM_GPU_MEMORY_UTILIZATION:-0.35}
       OUTPUT_DIR: /app/output
