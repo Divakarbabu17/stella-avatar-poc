@@ -23,6 +23,7 @@ from pathlib import Path
 import httpx
 
 from ..config import Settings
+from . import profiles
 
 logger = logging.getLogger("stella.avatar")
 
@@ -135,23 +136,37 @@ class AvatarStore:
                 pass
 
 
-def idle_image(settings: Settings) -> Path | None:
-    folder = settings.avatars_dir / settings.musetalk_avatar_id
+def idle_image(settings: Settings, avatar_id: str | None = None) -> Path | None:
+    folder = settings.avatars_dir / (avatar_id or settings.musetalk_avatar_id)
     for name in IDLE_IMAGE_NAMES:
         if (folder / name).is_file():
             return folder / name
     return None
 
 
+def avatar_ids(settings: Settings) -> list[str]:
+    if not settings.avatars_dir.is_dir():
+        return []
+    return [f.name for f in sorted(settings.avatars_dir.iterdir()) if f.is_dir() and AVATAR_ID_PATTERN.match(f.name)]
+
+
 def list_avatars(settings: Settings) -> list[dict]:
-    """Avatar folders under AVATARS_DIR and the reference file MuseTalk would use for each."""
+    """Avatar folders under AVATARS_DIR: MuseTalk reference file, profile (voice) and idle image.
+
+    "usable" is false when profile.json exists but is invalid; such an avatar is not offered.
+    """
     found = []
-    if settings.avatars_dir.is_dir():
-        for folder in sorted(settings.avatars_dir.iterdir()):
-            if not (folder.is_dir() and AVATAR_ID_PATTERN.match(folder.name)):
-                continue
-            reference = next((f"reference{ext}" for ext in REFERENCE_EXTENSIONS if (folder / f"reference{ext}").is_file()), None)
-            found.append({"id": folder.name, "reference": reference, "default": folder.name == settings.musetalk_avatar_id})
+    for avatar_id in avatar_ids(settings):
+        folder = settings.avatars_dir / avatar_id
+        reference = next((f"reference{ext}" for ext in REFERENCE_EXTENSIONS if (folder / f"reference{ext}").is_file()), None)
+        entry = {"id": avatar_id, "reference": reference, "default": avatar_id == settings.musetalk_avatar_id,
+                 "idle_image": idle_image(settings, avatar_id) is not None, "profile": None, "usable": True}
+        try:
+            profile = profiles.load_profile(settings.avatars_dir, avatar_id)
+            entry["profile"] = profile.public() if profile else None
+        except profiles.ProfileError as error:
+            entry.update(usable=False, profile_error=str(error))
+        found.append(entry)
     return found
 
 

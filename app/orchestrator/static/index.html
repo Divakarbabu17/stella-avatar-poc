@@ -75,7 +75,12 @@
         <span id="timer" class="timer" hidden>0.0 s</span>
         <button id="stop-audio" type="button" disabled>Stop playback</button>
         <button id="replay" type="button" disabled>Replay</button>
-        <label class="voice">Voice
+        <label class="voice">Avatar
+          <select id="avatar-pick"><option value="">Loading…</option></select>
+        </label>
+        <span id="voice-info" class="hint" hidden></span>
+        <!-- Only for avatars without a profile.json; otherwise the avatar's profile fixes the voice. -->
+        <label id="voice-label" class="voice" hidden>Voice
           <select id="voice">
             <option value="af_heart">af_heart (US, female)</option>
             <option value="af_bella">af_bella (US, female)</option>

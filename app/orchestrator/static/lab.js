@@ -350,7 +350,8 @@
       const data = await res.json();
       select.replaceChildren();
       for (const a of data.avatars || []) {
-        const label = `${a.id}${a.default ? " (default)" : ""} · ${a.reference || "no reference file yet"}`;
+        const voice = a.profile ? ` · voice ${a.profile.voice}` : a.usable ? "" : " · invalid profile.json";
+        const label = `${a.id}${a.default ? " (default)" : ""} · ${a.reference || "no reference file yet"}${voice}`;
         const option = el("option", "", label);
         option.value = a.id;
         option.selected = a.default;

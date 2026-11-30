@@ -27,7 +27,7 @@ from ..schemas import ChatMessage, GenerateRequest, SynthesizeRequest
 from ..servers.common import saved_upload
 from ..services import InvalidInputError, ServiceUnavailableError
 from ..services.voice import process_voice
-from . import avatar
+from . import avatar, profiles
 from .clients import KokoroClient, QwenClient, VllmQwenClient, WhisperClient
 from .limits import StageBusy, StageLimiter
 
@@ -108,6 +108,7 @@ async def lifespan(app: FastAPI):
     app.state.musetalk = avatar.MuseTalkClient(settings)
     app.state.avatar_store = avatar.AvatarStore(settings.output_dir / "avatar_videos", settings.avatar_video_ttl_minutes)
     app.state.perf = PerfLog()
+    profiles.check_all(settings.avatars_dir, avatar.avatar_ids(settings))
     yield
     for client in (app.state.whisper, app.state.qwen, app.state.kokoro, app.state.musetalk):
         client.close()
@@ -170,6 +171,21 @@ def _render_avatar(state, wav: bytes, wanted: bool, waits: dict[str, float] | No
             "busy": True,
             "error": "The avatar renderer is busy with other users, so this reply is voice only.",
         }
+
+
+def _resolve_avatar(settings, requested: str | None) -> tuple[str, "profiles.AvatarProfile | None"]:
+    """Avatar for this turn (default MUSETALK_AVATAR_ID) and its profile, or HTTP 422."""
+    avatar_id = (requested or "").strip().lower() or settings.musetalk_avatar_id
+    if not avatar.AVATAR_ID_PATTERN.match(avatar_id):
+        raise HTTPException(status_code=422, detail=f"Invalid avatar id '{avatar_id}'.")
+    if requested and not (settings.avatars_dir / avatar_id).is_dir():
+        raise HTTPException(status_code=422, detail=f"Unknown avatar '{avatar_id}'.")
+    try:
+        return avatar_id, profiles.load_profile(settings.avatars_dir, avatar_id)
+    except profiles.ProfileError as error:
+        raise HTTPException(
+            status_code=422, detail=f"Avatar '{avatar_id}' cannot be used: its {profiles.PROFILE_FILE} is invalid ({error})."
+        ) from error
 
 
 def _admit(stack: ExitStack, state) -> None:
@@ -319,9 +335,15 @@ def conversation_turn(
     voice: str | None = Form(default=None),
     max_new_tokens: int | None = Form(default=None, ge=1, le=512),
     avatar_video: bool = Form(default=True, alias="avatar"),
+    avatar_id: str | None = Form(default=None),
 ):
     """One browser voice turn: recorded audio (+ session history) -> transcript, reply, WAV
     (+ MuseTalk avatar video when enabled).
+
+    avatar_id (default MUSETALK_AVATAR_ID) selects the avatar. When the avatar has a
+    profile.json, its voice, speed and optional system prompt are used and the `voice`
+    field is ignored, so the same avatar ID drives Kokoro and MuseTalk in this turn.
+    Without a profile, `voice` is used as before.
 
     Accepts any format FFmpeg decodes (browser webm/opus, ogg/opus, mp4/aac, wav);
     the whisper container converts it to 16 kHz PCM. The reply audio is returned
@@ -339,6 +361,11 @@ def conversation_turn(
         raise HTTPException(status_code=422, detail=f"Invalid history: {error}") from error
     keep = state.settings.conversation_history_messages
     recent = [turn.model_dump() for turn in turns[-keep:]] if keep > 0 else []
+    avatar_id, profile = _resolve_avatar(state.settings, avatar_id)
+    if profile:
+        voice, speed, system_prompt = profile.voice, profile.speed, profile.system_prompt
+    else:
+        speed, system_prompt = None, None
 
     waits: dict[str, float] = {}
     with ExitStack() as admission:
@@ -348,15 +375,21 @@ def conversation_turn(
         with saved_upload(file, state.settings.max_upload_mb) as audio_path:
             result = process_voice(
                 audio_path, *_proxies(state, waits),
+                system_prompt=system_prompt,
                 max_new_tokens=max_new_tokens or state.settings.conversation_max_new_tokens,
-                voice=voice, history=recent,
+                voice=voice, speed=speed, history=recent,
             )
-        avatar_result = None if result.failed_stage else _render_avatar(state, result.wav, avatar_video, waits)
+        avatar_result = (
+            None if result.failed_stage else _render_avatar(state, result.wav, avatar_video, waits, avatar_id)
+        )
 
     body = {
         "transcript": result.transcript,
         "response": result.response,
         "history_messages_used": len(recent),
+        "avatar_id": avatar_id,
+        # The voice actually used: from the avatar's profile, else the browser's choice.
+        "voice": {"voice": voice, "speed": speed, "source": "profile" if profile else "request"},
         "timings": _round(result.timings),
     }
     body["timings"].update(_queue_timings(waits))
@@ -435,20 +468,24 @@ def system_status(request: Request):
 
 
 @app.get("/api/avatar/status")
-def avatar_status(request: Request):
-    """What the page needs at load time: is the avatar on, is the GPU service ready, is there an idle image."""
+def avatar_status(request: Request, avatar_id: str | None = None):
+    """What the page needs for the chosen avatar (default MUSETALK_AVATAR_ID): is the
+    avatar video on, is the GPU service ready, its idle image and its profile (voice)."""
     settings = request.app.state.settings
+    avatar_id, profile = _resolve_avatar(settings, avatar_id)
     return {
         "enabled": settings.musetalk_enabled,
-        "avatar_id": settings.musetalk_avatar_id,
+        "avatar_id": avatar_id,
+        "profile": profile.public() if profile else None,
         "service": request.app.state.musetalk.health(),
-        "idle_image_url": "/api/avatar/idle-image" if avatar.idle_image(settings) else None,
+        "idle_image_url": f"/api/avatar/idle-image?avatar_id={avatar_id}" if avatar.idle_image(settings, avatar_id) else None,
     }
 
 
 @app.get("/api/avatar/avatars")
 def avatar_list(request: Request):
-    """AI Lab: avatar folders (avatars/<id>/) and their MuseTalk reference file."""
+    """Avatar folders (avatars/<id>/): MuseTalk reference file, profile (voice), idle image.
+    Used by the Stella Chat avatar picker and the AI Lab."""
     settings = request.app.state.settings
     return {"default_avatar": settings.musetalk_avatar_id, "avatars": avatar.list_avatars(settings)}
 
@@ -491,8 +528,12 @@ def avatar_generate(request: Request, file: UploadFile = File(...), avatar_id: s
 
 
 @app.get("/api/avatar/idle-image")
-def avatar_idle_image(request: Request):
-    path = avatar.idle_image(request.app.state.settings)
+def avatar_idle_image(request: Request, avatar_id: str | None = None):
+    settings = request.app.state.settings
+    avatar_id = (avatar_id or "").strip().lower() or settings.musetalk_avatar_id
+    if not avatar.AVATAR_ID_PATTERN.match(avatar_id):
+        raise HTTPException(status_code=422, detail=f"Invalid avatar id '{avatar_id}'.")
+    path = avatar.idle_image(settings, avatar_id)
     if path is None:
         raise HTTPException(status_code=404, detail="No idle image configured for this avatar.")
     return FileResponse(path, headers={"Cache-Control": "no-cache"})

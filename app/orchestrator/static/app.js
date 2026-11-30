@@ -9,6 +9,7 @@
 const ENDPOINT = "/api/conversation/turn";
 const STORAGE_KEY = "stella.conversation.v1";
 const AVATAR_PREF_KEY = "stella.avatar.enabled";
+const AVATAR_ID_KEY = "stella.avatar.id";
 const MAX_RECORD_SECONDS = 60;
 const MIN_RECORD_MS = 500;
 // First type the browser supports wins; Chrome/Edge: webm, Firefox: ogg, Safari: mp4.
@@ -22,6 +23,7 @@ const els = {
   stage: $("stage"), idleImg: $("avatar-idle"), placeholder: $("avatar-placeholder"), video: $("avatar-video"),
   overlay: $("stage-overlay"), overlayText: $("overlay-text"), tapToPlay: $("tap-to-play"),
   badge: $("avatar-badge"), avatarToggle: $("avatar-toggle"),
+  avatarPick: $("avatar-pick"), voiceLabel: $("voice-label"), voiceInfo: $("voice-info"),
 };
 
 const state = {
@@ -37,7 +39,11 @@ const state = {
   media: null,                 // { kind: "video" | "audio", el, turn } - the reply currently loaded
   unlocked: false,
   avatarEnabled: false,        // server has MUSETALK_ENABLED=true
+  avatarId: null,              // chosen avatar (avatars/<id>/); null = server default
+  profile: null,               // its profile.json (voice fixed by the avatar), or null
 };
+
+const assistantName = () => (state.profile && state.profile.display_name) || "Stella";
 
 // ---------- state & rendering ----------
 
@@ -56,6 +62,7 @@ function setPhase(phase) {
   els.replay.disabled = !state.media || phase === "processing" || recording || phase === "speaking";
   els.clear.disabled = phase === "processing" || recording;
   els.voice.disabled = phase === "processing" || recording;
+  els.avatarPick.disabled = phase === "processing" || recording || els.avatarPick.options.length < 2;
   els.avatarToggle.disabled = !state.avatarEnabled || phase === "processing" || recording;
   els.timer.hidden = !recording;
   els.overlay.hidden = phase !== "processing";
@@ -73,12 +80,12 @@ function fail(text) {
   setPhase("error");
 }
 
-function bubble(role, text, meta, pending = false) {
+function bubble(role, text, meta, pending = false, name = "Stella") {
   const div = document.createElement("div");
   div.className = `bubble ${role}${pending ? " pending" : ""}`;
   const who = document.createElement("span");
   who.className = "who";
-  who.textContent = role === "user" ? "You" : "Stella";
+  who.textContent = role === "user" ? "You" : name;
   div.append(who, document.createTextNode(text));
   if (meta) {
     const m = document.createElement("span");
@@ -94,9 +101,9 @@ function renderConversation(pendingText) {
   if (!state.turns.length && !pendingText) els.conversation.append(els.empty);
   for (const turn of state.turns) {
     els.conversation.append(bubble("user", turn.user));
-    els.conversation.append(bubble("assistant", turn.assistant, turnMeta(turn)));
+    els.conversation.append(bubble("assistant", turn.assistant, turnMeta(turn), false, turn.name || "Stella"));
   }
-  if (pendingText) els.conversation.append(bubble("assistant", pendingText, null, true));
+  if (pendingText) els.conversation.append(bubble("assistant", pendingText, null, true, assistantName()));
   els.conversation.scrollTop = els.conversation.scrollHeight;
 }
 
@@ -138,22 +145,65 @@ function setBadge(status, detail) {
   els.badge.title = detail || "";
 }
 
+function showProfile(profile) {
+  state.profile = profile || null;
+  // An avatar with a profile speaks with its own voice; the free voice list is only
+  // for avatars without one (older setups).
+  els.voiceLabel.hidden = !!state.profile;
+  els.voiceInfo.hidden = !state.profile;
+  if (state.profile) {
+    const p = state.profile;
+    els.voiceInfo.textContent = `Voice: ${p.voice} (${p.gender}, ${p.language}${p.speed !== 1 ? `, ${p.speed}×` : ""})`;
+  }
+  els.placeholder.querySelector("span").textContent = assistantName();
+  els.idleImg.alt = assistantName();
+}
+
 async function loadAvatarStatus() {
   try {
-    const res = await fetch("/api/avatar/status", { cache: "no-store" });
+    const query = state.avatarId ? `?avatar_id=${encodeURIComponent(state.avatarId)}` : "";
+    const res = await fetch(`/api/avatar/status${query}`, { cache: "no-store" });
     const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
     state.avatarEnabled = !!data.enabled;
+    showProfile(data.profile);
+    els.idleImg.onload = null;
+    els.idleImg.hidden = true;
+    els.placeholder.hidden = false;
     if (data.idle_image_url) {
-      els.idleImg.src = `${data.idle_image_url}?t=${Date.now()}`;
       els.idleImg.onload = () => { els.idleImg.hidden = false; els.placeholder.hidden = true; };
+      els.idleImg.src = `${data.idle_image_url}&t=${Date.now()}`;
     }
     if (!data.enabled) setBadge("disabled");
     else if (!els.avatarToggle.checked) setBadge("off");
     else setBadge(data.service && data.service.status, data.service && data.service.error);
-  } catch {
-    setBadge("unavailable", "Could not read /api/avatar/status");
+  } catch (error) {
+    setBadge("unavailable", `Could not read /api/avatar/status: ${error.message}`);
   }
   setPhase(state.phase);
+}
+
+// Avatars the page may offer: every avatars/<id>/ folder whose profile.json is valid
+// (or that has none). The choice is remembered in this browser.
+async function loadAvatars() {
+  let data = { avatars: [] };
+  try {
+    const res = await fetch("/api/avatar/avatars", { cache: "no-store" });
+    if (res.ok) data = await res.json();
+  } catch { /* fall back to the server default below */ }
+  const usable = (data.avatars || []).filter((a) => a.usable);
+  let saved = null;
+  try { saved = localStorage.getItem(AVATAR_ID_KEY); } catch { /* storage unavailable */ }
+  const pick = usable.find((a) => a.id === saved) || usable.find((a) => a.default) || usable[0];
+  els.avatarPick.replaceChildren(...usable.map((a) => {
+    const p = a.profile;
+    const option = new Option(p ? `${p.display_name} (${p.gender} voice)` : a.id, a.id);
+    option.selected = pick && a.id === pick.id;
+    return option;
+  }));
+  if (!usable.length) els.avatarPick.append(new Option("Default", ""));
+  state.avatarId = pick ? pick.id : null;
+  await loadAvatarStatus();
 }
 
 function loadAvatarPreference() {
@@ -307,13 +357,15 @@ function errorText(status, data) {
 async function sendTurn(blob, mime, recordingInfo) {
   setPhase("processing");
   const wantAvatar = state.avatarEnabled && els.avatarToggle.checked;
-  els.overlayText.textContent = wantAvatar ? "Thinking and rendering Stella…" : "Thinking…";
+  els.overlayText.textContent = wantAvatar ? `Thinking and rendering ${assistantName()}…` : "Thinking…";
   renderConversation("Listening and thinking…");
 
   const form = new FormData();
   form.append("file", blob, `recording.${extensionFor(mime)}`);
   form.append("history", JSON.stringify(historyForServer()));
-  form.append("voice", els.voice.value);
+  if (state.avatarId) form.append("avatar_id", state.avatarId);
+  // The server ignores this when the avatar has a profile (its own voice wins).
+  if (!state.profile) form.append("voice", els.voice.value);
   form.append("avatar", wantAvatar ? "true" : "false");
 
   let res;
@@ -341,7 +393,7 @@ async function sendTurn(blob, mime, recordingInfo) {
     synthesis: t.synthesis_seconds, server: t.total_seconds,
     musetalk: avt.musetalk_render_seconds, avatar: avt.avatar_seconds, queue: t.queue_seconds,
   };
-  const turn = { user: data.transcript, assistant: data.response, timings, avatarStatus: av.status };
+  const turn = { user: data.transcript, assistant: data.response, timings, avatarStatus: av.status, name: assistantName() };
   state.turns.push(turn);
   saveTurns();
   renderConversation();
@@ -467,6 +519,13 @@ els.mic.addEventListener("click", () => (state.phase === "recording" ? stopRecor
 els.stopAudio.addEventListener("click", stopPlayback);
 els.replay.addEventListener("click", () => { showMessage(""); startPlayback(); });
 els.tapToPlay.addEventListener("click", () => { showMessage(""); startPlayback(); });
+els.avatarPick.addEventListener("change", () => {
+  stopPlayback();
+  state.avatarId = els.avatarPick.value || null;
+  try { localStorage.setItem(AVATAR_ID_KEY, els.avatarPick.value); } catch { /* ignore */ }
+  showMessage("");
+  loadAvatarStatus();
+});
 els.avatarToggle.addEventListener("change", () => {
   try { localStorage.setItem(AVATAR_PREF_KEY, String(els.avatarToggle.checked)); } catch { /* ignore */ }
   loadAvatarStatus();
@@ -494,4 +553,4 @@ loadAvatarPreference();
 renderConversation();
 renderMetrics(state.turns.length ? state.turns[state.turns.length - 1].timings : {});
 setPhase("idle");
-loadAvatarStatus();
+loadAvatars();

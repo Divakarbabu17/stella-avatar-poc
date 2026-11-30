@@ -18,6 +18,7 @@ musetalk/outputs/
 # Optional orchestrator TLS certificate and private key (compose.gpu.yaml)
 certs/
 
-# Avatar media (personal likeness): keep only the instructions in git
+# Avatar media (personal likeness): keep only the instructions and the voice profile in git
 avatars/*/*
 !avatars/*/README.md
+!avatars/*/profile.json

@@ -11,6 +11,44 @@ digits, `-` and `_`.
 | `reference.mp4` | musetalk service | One of these two. A video is recommended. |
 | `reference.png` / `reference.jpg` | musetalk service | Used only if there is no video. |
 | `idle.png` / `idle.jpg` / `idle.webp` | Web page, shown while idle/processing | Optional |
+| `profile.json` | Orchestrator: name, voice and speed for this avatar | Recommended (in git) |
+
+## Voice profile (`profile.json`)
+
+The page lets users choose an avatar, never a voice. The orchestrator reads the
+chosen avatar's `profile.json`, sends its voice to Kokoro and the same avatar ID to
+MuseTalk, so the face and the voice always match.
+
+```json
+{
+  "display_name": "Stella",
+  "gender": "female",
+  "voice": "af_heart",
+  "speed": 1.0,
+  "language": "en-US"
+}
+```
+
+| Field | Rule |
+|---|---|
+| `gender` | `female` or `male` |
+| `voice` | Kokoro English voice. The second letter must match `gender`: `af_*`/`bf_*` female, `am_*`/`bm_*` male (e.g. `af_heart`, `am_michael`, `bf_emma`, `bm_george`) |
+| `language` | Optional. `en-US` for `a*` voices, `en-GB` for `b*` voices |
+| `speed` | Optional, 0.5 to 2.0 (default 1.0) |
+| `display_name` | Optional. Shown in the page (default: the folder name) |
+| `system_prompt` | Optional. The persona Qwen3 uses for this avatar (e.g. "You are Arjun, ..."). Default: the built-in Stella prompt |
+
+An avatar whose `profile.json` breaks a rule is not offered, and the orchestrator
+log says why (`docker compose logs orchestrator`). An avatar without a
+`profile.json` still works the old way: the page shows a voice list.
+
+**Offline servers:** Kokoro downloads a voice (~0.5 MB) the first time it is used.
+On a server without internet access (`HF_HUB_OFFLINE=1`), download every voice
+named in a profile while the server is still online, for example:
+
+```
+docker compose -f compose.gpu.yaml exec kokoro python -c "from huggingface_hub import hf_hub_download; print(hf_hub_download('hexgrad/Kokoro-82M', 'voices/am_michael.pt', cache_dir='/app/models/huggingface'))"
+```
 
 MuseTalk looks for `reference.mp4`, `.mov`, `.mkv`, `.avi`, then `.png`, `.jpg`,
 `.jpeg`, in that order.
@@ -44,4 +82,7 @@ MuseTalk looks for `reference.mp4`, `.mov`, `.mkv`, `.avi`, then `.png`, `.jpg`,
    neutral placeholder.
 
 To add another avatar, create `avatars/<new-id>/` with its own `reference.mp4`,
-set `MUSETALK_AVATAR_ID=<new-id>` in `.env` and run `docker compose up -d`.
+`idle.png` and `profile.json`, then restart the orchestrator. It appears in the
+page's Avatar list; users switch between avatars there. `MUSETALK_AVATAR_ID`
+only sets the default avatar (the one MuseTalk prepares at startup; others are
+prepared on their first use, which takes about as long as the first start).
